@@ -10,13 +10,20 @@ import os
 import subprocess
 import threading
 import time
+import uuid
 from ctypes import wintypes
+
+from .paths import plain
 
 kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
 shell32 = ctypes.WinDLL("shell32", use_last_error=True)
 user32 = ctypes.WinDLL("user32", use_last_error=True)
 
 CREATE_NO_WINDOW = 0x08000000
+WINDIR = os.environ.get("SystemRoot", r"C:\Windows")
+# full paths, so a program with the same name in the current folder is never started instead
+EXPLORER = os.path.join(WINDIR, "explorer.exe")
+POWERSHELL = os.path.join(WINDIR, "System32", "WindowsPowerShell", "v1.0", "powershell.exe")
 
 DRIVE_TYPES = {0: "unknown", 1: "no root", 2: "removable", 3: "fixed", 4: "network", 5: "optical", 6: "ramdisk"}
 
@@ -145,7 +152,7 @@ def hardware_info(max_age: float = 300) -> dict | None:
         if _hw_cache["data"] is not None and time.time() - _hw_cache["ts"] < max_age:
             return _hw_cache["data"]
         try:
-            res = subprocess.run(["powershell", "-NoProfile", "-NonInteractive", "-Command", _PS_QUERY],
+            res = subprocess.run([POWERSHELL, "-NoProfile", "-NonInteractive", "-Command", _PS_QUERY],
                                  capture_output=True, text=True, timeout=45, creationflags=CREATE_NO_WINDOW)
             data = json.loads(res.stdout) if res.stdout.strip() else None
         except Exception:
@@ -231,14 +238,72 @@ class SHFILEOPSTRUCTW(ctypes.Structure):
                 ("hNameMappings", ctypes.c_void_p), ("lpszProgressTitle", wintypes.LPCWSTR)]
 
 
-def send_to_recycle_bin(path: str) -> tuple[bool, str]:
-    """Move one file or folder to the Recycle Bin (undoable)."""
+def _bin_capacity(volume_root: str, total: int) -> int:
+    """How many bytes the Recycle Bin of this volume may hold; 0 when it is switched off."""
+    import winreg
+    base = r"Software\Microsoft\Windows\CurrentVersion\Explorer\BitBucket"
+    for hive in (winreg.HKEY_LOCAL_MACHINE, winreg.HKEY_CURRENT_USER):
+        try:
+            with winreg.OpenKey(hive, r"Software\Microsoft\Windows\CurrentVersion\Policies\Explorer") as k:
+                if winreg.QueryValueEx(k, "NoRecycleFiles")[0]:
+                    return 0
+        except OSError:
+            pass
+    name = ctypes.create_unicode_buffer(64)
+    if kernel32.GetVolumeNameForVolumeMountPointW(ctypes.c_wchar_p(volume_root), name, 64):
+        guid = name.value[name.value.find("{"):].rstrip("\\")
+        try:
+            with winreg.OpenKey(winreg.HKEY_CURRENT_USER, base + "\\Volume\\" + guid) as k:
+                try:
+                    if winreg.QueryValueEx(k, "NukeOnDelete")[0]:
+                        return 0
+                except OSError:
+                    pass
+                return int(winreg.QueryValueEx(k, "MaxCapacity")[0]) * 1024 ** 2
+        except OSError:
+            pass
+    return total // 20  # no setting stored yet: assume Windows' smallest default, 5% of the drive
+
+
+def recycle_problem(path: str, size: int, longest: int) -> str | None:
+    """Why Windows would erase this instead of recycling it (it does so without failing), or None.
+    size = logical bytes, longest = length of the longest path inside."""
+    p = plain(path)
+    if p.startswith("\\\\"):
+        return "Network locations have no Recycle Bin"
+    if longest >= 260 or p != p.rstrip(". "):
+        return "The Recycle Bin cannot hold this path (too long, or an unusual name)"
+    buf = ctypes.create_unicode_buffer(261)
+    if not kernel32.GetVolumePathNameW(ctypes.c_wchar_p(p), buf, 261):
+        return "Could not check the Recycle Bin of this drive"
+    root = buf.value
+    if kernel32.GetDriveTypeW(ctypes.c_wchar_p(root)) != 3:
+        return "This drive has no Recycle Bin"
+    space, info = _space(root), recycle_bin_info(root)
+    if not space or not info["ok"]:
+        return "Could not check the Recycle Bin of this drive"
+    cap = _bin_capacity(root, space[0])
+    if not cap:
+        return "The Recycle Bin is switched off for this drive"
+    if size > cap:
+        return "Too big for the Recycle Bin"
+    if size + info["size"] > cap:
+        return "The Recycle Bin does not have enough room left; empty it first"
+    return None
+
+
+def send_to_recycle_bin(path: str, size: int = 0, longest: int = 0) -> tuple[bool, str]:
+    """Move one file or folder to the Recycle Bin (undoable). Refuses when Windows would erase it instead."""
     if not os.path.lexists(path):
         return False, "No longer exists"
+    why = recycle_problem(path, size, max(longest, len(plain(path))))
+    if why:
+        return False, why + ". Nothing was deleted; choose 'Delete permanently' if you are sure"
     op = SHFILEOPSTRUCTW()
     op.wFunc = 3  # FO_DELETE
     op.pFrom = path + "\x00\x00"
-    op.fFlags = 0x40 | 0x10 | 0x4 | 0x400  # ALLOWUNDO | NOCONFIRMATION | SILENT | NOERRORUI
+    # ALLOWUNDO | NOCONFIRMATION | SILENT | NOERRORUI | WANTNUKEWARNING (Windows asks before erasing for good)
+    op.fFlags = 0x40 | 0x10 | 0x4 | 0x400 | 0x4000
     rc = shell32.SHFileOperationW(ctypes.byref(op))
     if rc != 0:
         return False, f"Windows could not recycle it (code 0x{rc:X}); it may be in use or too long a path"
@@ -255,9 +320,9 @@ def open_path(path: str) -> None:
 
 def reveal_in_explorer(path: str) -> None:
     if os.path.isdir(path) and not os.path.isfile(path):
-        subprocess.Popen(["explorer", path], creationflags=CREATE_NO_WINDOW)
+        subprocess.Popen([EXPLORER, path], creationflags=CREATE_NO_WINDOW)
     else:
-        subprocess.Popen(f'explorer /select,"{path}"', creationflags=CREATE_NO_WINDOW)
+        subprocess.Popen(f'"{EXPLORER}" /select,"{path}"', creationflags=CREATE_NO_WINDOW)
 
 
 class SHELLEXECUTEINFOW(ctypes.Structure):
@@ -332,25 +397,64 @@ def copy_to_clipboard(text: str) -> bool:
 
 # ---------------------------------------------------------------- priority
 
-def set_background_priority(on: bool = True) -> None:
+kernel32.GetCurrentThread.restype = wintypes.HANDLE
+kernel32.SetThreadPriority.argtypes = [wintypes.HANDLE, ctypes.c_int]
+
+
+def set_background_priority(on: bool = True) -> bool:
     """THREAD_MODE_BACKGROUND lowers both CPU and disk I/O priority for the calling thread."""
-    h = kernel32.GetCurrentThread()
-    kernel32.SetThreadPriority(h, 0x00010000 if on else 0x00020000)
+    return bool(kernel32.SetThreadPriority(kernel32.GetCurrentThread(), 0x00010000 if on else 0x00020000))
+
+
+_FOLDER_IDS = {
+    "home": "5E6C858F-0E22-4760-9AFE-EA3317B67173", "desktop": "B4BFCC3A-DB2C-424C-B029-7FE99A87C641",
+    "documents": "FDD39AD0-238F-46AF-ADB4-6C85480369C7", "downloads": "374DE290-123F-4565-9164-39C4925E467B",
+    "pictures": "33E28130-4E1E-4676-835A-98395C3BC3BB", "music": "4BD8D571-6D19-48D3-BE97-422220080E43",
+    "videos": "18989B1D-99B5-455B-841C-AB7C74E4DDFC", "localappdata": "F1B32785-6FBA-4FCF-9D55-7B8E7F157091",
+    "locallow": "A520A1A4-1780-4FF6-BD18-167343C5AF16", "appdata": "3EB685DB-65F9-4CF6-A03A-E3EF65729F3D",
+    "users": "0762D272-C50A-4BB0-A382-697DCD729B80", "public": "DFDF76A2-C82A-4D63-906A-5644AC457385",
+    "program_data": "62AB5D82-FDC1-4DC3-A9DD-070D1D495D97", "onedrive": "A52BBA46-E9E1-435F-B3D9-28DAA648C0F6",
+}
+_folders_cache: dict = {"ts": 0.0, "data": None}
+
+
+def _known_folder(guid: str) -> str | None:
+    """Where Windows really keeps a folder (Desktop and Documents are often moved into OneDrive)."""
+    ptr = ctypes.c_wchar_p()
+    fid = (ctypes.c_byte * 16).from_buffer_copy(uuid.UUID(guid).bytes_le)
+    hr = shell32.SHGetKnownFolderPath(ctypes.byref(fid), 0x4000, None, ctypes.byref(ptr))  # KF_FLAG_DONT_VERIFY
+    value = ptr.value if hr == 0 else None
+    ctypes.windll.ole32.CoTaskMemFree(ptr)
+    return value
 
 
 def known_folders() -> dict:
+    if _folders_cache["data"] and time.time() - _folders_cache["ts"] < 60:
+        return dict(_folders_cache["data"])
     home = os.path.expanduser("~")
-    windir = os.environ.get("WINDIR", r"C:\Windows")
-    return {
+    temp = os.environ.get("TEMP", os.path.join(home, "AppData", "Local", "Temp"))
+    try:
+        temp = plain(os.path.realpath(temp))  # TEMP is often stored as a short name (C:\\Users\\LONGNA~1\\...)
+    except OSError:
+        pass
+    data = {
         "home": home,
         "downloads": os.path.join(home, "Downloads"),
         "desktop": os.path.join(home, "Desktop"),
         "documents": os.path.join(home, "Documents"),
-        "temp": os.environ.get("TEMP", os.path.join(home, "AppData", "Local", "Temp")),
-        "windir": windir,
+        "windir": os.environ.get("WINDIR", WINDIR),
         "program_files": os.environ.get("ProgramFiles", r"C:\Program Files"),
         "program_files_x86": os.environ.get("ProgramFiles(x86)", r"C:\Program Files (x86)"),
         "program_data": os.environ.get("ProgramData", r"C:\ProgramData"),
         "appdata": os.environ.get("APPDATA", os.path.join(home, "AppData", "Roaming")),
         "localappdata": os.environ.get("LOCALAPPDATA", os.path.join(home, "AppData", "Local")),
+        "locallow": os.path.join(home, "AppData", "LocalLow"),
+        "users": os.path.dirname(home),
     }
+    for key, guid in _FOLDER_IDS.items():
+        found = _known_folder(guid)
+        if found:
+            data[key] = found
+    data["temp"] = temp
+    _folders_cache.update(ts=time.time(), data=data)
+    return dict(data)

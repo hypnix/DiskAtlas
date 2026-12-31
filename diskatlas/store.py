@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import sqlite3
 import threading
 import time
@@ -63,7 +64,7 @@ CREATE INDEX IF NOT EXISTS dirs_size ON dirs(size DESC);
 
 DEFAULT_SETTINGS = {
     "scan_speed": "balanced",       # full | balanced | gentle
-    "background_io": True,          # lower CPU + disk priority of scanner threads
+    "background_io": False,         # lower CPU + disk priority while scanning; up to several times slower
     "skip_cloud_hash": True,        # never read cloud-only (OneDrive) files when hashing
     "dup_min_size": 1024 * 1024,    # ignore files smaller than this for duplicates
     "dup_include_system": False,
@@ -71,8 +72,25 @@ DEFAULT_SETTINGS = {
     "large_file_threshold": 1024 ** 3,
     "unused_days": 180,
     "keep_scans": 5,
-    "follow_links": False,          # never follow junctions/symlinks (prevents loops & double counting)
 }
+
+SETTING_RANGES = {"dup_min_size": (1, 1 << 50), "large_file_threshold": (1, 1 << 50), "unused_days": (30, 36500), "keep_scans": (1, 200)}
+SETTING_CHOICES = {"scan_speed": ("full", "balanced", "gentle"), "delete_mode": ("recycle", "permanent")}
+
+
+def check_setting(key: str, value):
+    """Return the value if it is usable, else raise ValueError."""
+    if key in SETTING_CHOICES:
+        if value in SETTING_CHOICES[key]:
+            return value
+    elif key in SETTING_RANGES:
+        low, high = SETTING_RANGES[key]
+        if isinstance(value, (int, float)) and not isinstance(value, bool) and low <= value <= high:
+            return int(value)
+    elif isinstance(value, bool):
+        return value
+    raise ValueError(f"Not a valid value for {key}: {value!r}")
+
 
 _local = threading.local()
 _catalog_lock = threading.RLock()
@@ -98,13 +116,15 @@ def get_settings() -> dict:
     s = dict(DEFAULT_SETTINGS)
     for row in catalog().execute("SELECT key, value FROM settings"):
         try:
-            s[row["key"]] = json.loads(row["value"])
-        except Exception:
+            if row["key"] in DEFAULT_SETTINGS:
+                s[row["key"]] = check_setting(row["key"], json.loads(row["value"]))
+        except ValueError:
             pass
     return s
 
 
 def set_settings(values: dict) -> dict:
+    values = {k: check_setting(k, v) for k, v in values.items() if k in DEFAULT_SETTINGS}
     with _catalog_lock:
         con = catalog()
         for k, v in values.items():
@@ -136,41 +156,42 @@ def finalize_journal(con: sqlite3.Connection):
     con.execute("PRAGMA synchronous=NORMAL")
 
 
-_ro_cache_lock = threading.Lock()
-
-
 def scan_db(scan_id: int, write: bool = False) -> sqlite3.Connection:
-    """Per-thread cached connection to a scan database."""
+    """This thread's connection to a scan database. It stays open until release_connections(), which every
+    request and job calls when it ends, because Windows cannot delete a database that is open."""
     cache = getattr(_local, "scans", None)
     if cache is None:
         cache = _local.scans = {}
     key = (scan_id, write)
-    con = cache.get(key)
+    if key in cache:
+        return cache[key]
     path = scan_path(scan_id)
-    if con is not None:
-        stamp = getattr(con, "_stamp", None)
-        try:
-            cur = os.stat(path).st_ctime_ns
-        except OSError:
-            cur = None
-        if stamp == cur:
-            return con
-        try:
-            con.close()
-        except Exception:
-            pass
     if not os.path.exists(path):
         raise FileNotFoundError(f"Scan {scan_id} database is missing")
     con = sqlite3.connect(path, timeout=60, check_same_thread=False)
     con.row_factory = sqlite3.Row
     con.execute("PRAGMA cache_size=-32768")
     con.execute("PRAGMA temp_store=MEMORY")
-    try:
-        con._stamp = os.stat(path).st_ctime_ns  # type: ignore[attr-defined]
-    except Exception:
-        pass
     cache[key] = con
     return con
+
+
+def release_connections():
+    """Close this thread's scan databases (uncommitted changes are undone)."""
+    for scan_id in {k[0] for k in getattr(_local, "scans", None) or {}}:
+        drop_scan_connections(scan_id)
+
+
+def sweep_orphans():
+    """Remove snapshot files that are no longer in the catalog (they were in use when their scan was deleted)."""
+    known = {f"scan_{r[0]}.db" for r in catalog().execute("SELECT id FROM scans")}
+    for name in os.listdir(SCAN_DIR):
+        m = re.fullmatch(r"(scan_\d+\.db)(-wal|-shm|-journal)?", name)
+        if m and m.group(1) not in known:
+            try:
+                os.remove(os.path.join(SCAN_DIR, name))
+            except OSError:
+                pass  # still in use; the next sweep gets it
 
 
 def drop_scan_connections(scan_id: int):

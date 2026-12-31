@@ -20,9 +20,9 @@ from dataclasses import dataclass, field
 
 from . import categories as C
 from . import store
+from .paths import NAME_SURROGATE, clean, long as _long
 from .winapi import ALLOC_MASK, FA_HIDDEN, FA_REPARSE, FA_SYSTEM, on_disk_size, set_background_priority
 
-NAME_SURROGATE = 0x20000000
 FLAG_LINK = 1        # junction / symlink, not followed
 FLAG_DENIED = 2      # could not list (access denied)
 FLAG_ERROR = 4       # other listing error
@@ -42,15 +42,6 @@ SPEED = {  # (entries between pauses, pause seconds)
 
 class Cancelled(Exception):
     pass
-
-
-def _long(path: str) -> str:
-    """Extended-length path so folders deeper than 260 characters still list."""
-    if path.startswith("\\\\?\\"):
-        return path
-    if path.startswith("\\\\"):
-        return "\\\\?\\UNC\\" + path[2:]
-    return "\\\\?\\" + path
 
 
 @dataclass
@@ -166,7 +157,7 @@ class Scanner:
         self.p.errors += 1
         if self.errors_stored < MAX_ERRORS_STORED:
             self.errors_stored += 1
-            self.err_rows.append((path, msg))
+            self.err_rows.append((clean(path), msg))
 
     # -- walking
     def _open(self, fr: Frame):
@@ -224,7 +215,7 @@ class Scanner:
                     alloc = on_disk_size(_long(os.path.join(fr.path, name)))
                     if alloc is not None and alloc != size:
                         lsize, size = size, alloc
-                rows.append((fid, name, ext, size, st.st_mtime, getattr(st, "st_birthtime", st.st_ctime), st.st_atime, attrs, cat, lsize))
+                rows.append((fid, clean(name), clean(ext), size, st.st_mtime, getattr(st, "st_birthtime", st.st_ctime), st.st_atime, attrs, cat, lsize))
                 fr.own_size += size
                 fr.own_files += 1
                 cats[cat] += size
@@ -247,9 +238,9 @@ class Scanner:
                 target = target[4:]
         except OSError:
             pass
-        self.dir_rows.append((did, fr.id, did, fr.depth + 1, entry.name, path, 0, 0, 0, 0, 0, st.st_mtime,
+        self.dir_rows.append((did, fr.id, did, fr.depth + 1, clean(entry.name), clean(path), 0, 0, 0, 0, 0, st.st_mtime,
                               getattr(st, "st_birthtime", st.st_ctime), st.st_file_attributes, FLAG_LINK, None,
-                              ("Link to " + target) if target else "Junction/symlink (not followed)"))
+                              ("Link to " + clean(target)) if target else "Junction/symlink (not followed)"))
         fr.dirs += 1
 
     def _make_frame(self, parent: Frame | None, name: str, path: str, mtime, ctime, attrs) -> Frame:
@@ -270,7 +261,7 @@ class Scanner:
         return fr
 
     def _close(self, fr: Frame, parent: Frame | None):
-        self.dir_rows.append((fr.id, fr.parent, self.next_id - 1, fr.depth, fr.name, fr.path, fr.size, fr.files, fr.dirs,
+        self.dir_rows.append((fr.id, fr.parent, self.next_id - 1, fr.depth, clean(fr.name), clean(fr.path), fr.size, fr.files, fr.dirs,
                               fr.own_size, fr.own_files, fr.mtime, fr.ctime, fr.attrs, fr.flags,
                               json.dumps(fr.cats, separators=(",", ":")), fr.err))
         if parent is not None:
@@ -382,7 +373,7 @@ def cat_totals(con: sqlite3.Connection) -> list[int]:
 
 
 def subtree_rescan(old_con: sqlite3.Connection, new_con: sqlite3.Connection, old_db_path: str, dir_id: int,
-                   speed: str, background: bool, progress: Progress, scanner_holder: list) -> Frame:
+                   speed: str, background: bool, progress: Progress, scanner_holder: list, check=lambda: None) -> Frame:
     """Rescan one folder of an existing snapshot into a new snapshot, copying everything else.
 
     Rows before the folder keep their ids, the rescanned folder is written fresh starting at its old
@@ -403,12 +394,14 @@ def subtree_rescan(old_con: sqlite3.Connection, new_con: sqlite3.Connection, old
     new_con.execute("INSERT INTO files(dir,name,ext,size,mtime,ctime,atime,attrs,cat,hash,lsize) "
                     "SELECT dir,name,ext,size,mtime,ctime,atime,attrs,cat,hash,lsize FROM old.files WHERE dir < ?", (rid,))
     new_con.commit()
+    check()
     progress.phase = "scanning"
     hint, _ = C.hint_for_path(rpath)
     sc = Scanner(new_con, rpath, start_id=rid, parent_id=rparent, depth=rdepth, hint=hint, speed=speed,
                  background=background, progress=progress)
     scanner_holder.append(sc)
     root = sc.run()
+    check()
     new_last = sc.next_id - 1
     delta = new_last - rlast
     progress.phase = "copying"
@@ -417,8 +410,7 @@ def subtree_rescan(old_con: sqlite3.Connection, new_con: sqlite3.Connection, old
                        FROM old.dirs WHERE id > ?2""", (delta, rlast))
     new_con.execute("INSERT INTO files(dir,name,ext,size,mtime,ctime,atime,attrs,cat,hash,lsize) "
                     "SELECT dir+?, name,ext,size,mtime,ctime,atime,attrs,cat,hash,lsize FROM old.files WHERE dir > ?", (delta, rlast))
-    new_con.execute("INSERT INTO errors SELECT * FROM old.errors WHERE path NOT LIKE ? ESCAPE '\\'",
-                    (rpath.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%",))
+    new_con.execute("INSERT INTO errors SELECT * FROM old.errors WHERE path != ?1 AND substr(path, 1, length(?1) + 1) != ?1 || '\\'", (rpath,))
     new_con.commit()
     new_con.execute("DETACH DATABASE old")
     # apply differences up the ancestor chain

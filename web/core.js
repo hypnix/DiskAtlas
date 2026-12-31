@@ -405,8 +405,7 @@ async function reviewDelete(items, onDone) {
   if (!items.length) return;
   let review;
   try { review = (await api("/api/review", { body: { paths: items.map((i) => i.path) } })).items; } catch (e) { return errToast(e); }
-  const byPath = Object.fromEntries(review.map((r) => [r.path, r]));
-  const rows = items.map((i) => ({ ...i, ...byPath[i.path] }));
+  const rows = items.map((i, n) => ({ ...i, ...review[n] }));
   const allowed = rows.filter((r) => r.level !== "protected" && r.exists);
   const caution = allowed.filter((r) => r.level === "caution");
   const protectedRows = rows.filter((r) => r.level === "protected");
@@ -439,10 +438,10 @@ async function reviewDelete(items, onDone) {
     btn.disabled = true; btn.textContent = "Deleting…";
     const mode = $('input[name="dmode"]:checked', m.el).value;
     try {
-      const res = await api("/api/delete", { body: { items: allowed.map((r) => ({ path: r.path, scan_id: r.scan_id })), mode, confirmed: true, acknowledged: caution.length ? $("#ack", m.el).checked : false } });
+      const res = await api("/api/delete", { body: { items: allowed.map((r) => ({ path: r.path, scan_id: r.scan_id, keep: r.keep })), mode, confirmed: true, acknowledged: caution.length ? $("#ack", m.el).checked : false } });
       m.close();
       const fails = res.results.filter((r) => !r.ok && r.path);
-      toast(`${mode === "recycle" ? "Moved to Recycle Bin" : "Deleted"}: ${res.ok} item(s), ${bytes(res.freed)} freed.` + (fails.length ? `<br>${fails.length} failed: ${esc(fails[0].msg)}` : ""), fails.length ? "err" : "ok");
+      toast((mode === "recycle" ? `Moved to Recycle Bin: ${res.ok} item(s). Emptying the bin frees ${bytes(res.freed)}.` : `Deleted: ${res.ok} item(s), ${bytes(res.freed)} freed.`) + (fails.length ? `<br>${fails.length} failed: ${esc(fails[0].msg)}` : ""), fails.length ? "err" : "ok");
       await loadScans();
       onDone && onDone(res);
       emit("deleted", res);
@@ -603,10 +602,13 @@ async function route() {
   $$("#nav a").forEach((a) => a.classList.toggle("active", a.dataset.page === S.page || (S.page === "drive" && a.dataset.page === "drives")));
   if (S.cleanupFn) { try { S.cleanupFn(); } catch { /* ignore */ } S.cleanupFn = null; }
   S.listeners.jobs = (S.listeners.jobs || []).filter((f) => f.persistent);
-  const view = $("#view");
-  view.scrollTop = 0;
+  // every visit gets its own container, so a page that is still loading cannot write into the next one
+  const view = document.createElement("div");
+  view.style.display = "contents";
+  $("#view").replaceChildren(view);
+  $("#view").scrollTop = 0;
   $("#topbar-title").textContent = S.scan ? `${S.scan.root} · ${num(S.scan.files)} files · scanned ${date(S.scan.finished)}` : "";
-  try { await fn(view, params); } catch (e) { console.error(e); view.innerHTML = `<div class="page"><div class="callout bad">${esc(e.message)}</div></div>`; }
+  try { await fn(view, params); } catch (e) { if (!view.isConnected) return; console.error(e); view.innerHTML = `<div class="page"><div class="callout bad">${esc(e.message)}</div></div>`; }
 }
 function needScan(view, what = "this view") {
   if (S.scan) return false;

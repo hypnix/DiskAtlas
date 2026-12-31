@@ -13,6 +13,7 @@ import time
 import traceback
 
 from . import store
+from .paths import plain
 from .scanner import Cancelled, Progress, Scanner, build_indexes, cat_totals, compute_stats, subtree_rescan
 from .winapi import logical_drives
 
@@ -72,7 +73,7 @@ class ScanJob(Job):
     kind = "scan"
 
     def __init__(self, root: str, subtree_of: int | None = None, dir_id: int | None = None):
-        root = os.path.abspath(root)
+        root = os.path.abspath(plain(root))
         if len(root) == 2 and root[1] == ":":
             root += "\\"
         super().__init__(("Rescan " if dir_id else "Scan ") + root)
@@ -133,7 +134,7 @@ class ScanJob(Job):
                 old_path = store.scan_path(self.subtree_of)
                 old = store.scan_db(self.subtree_of)
                 root_fr = subtree_rescan(old, con, old_path, self.dir_id, settings["scan_speed"], settings["background_io"],
-                                         self.p, self._holder)
+                                         self.p, self._holder, self.checkpoint)
                 if self._pause.is_set() is False and self._holder:
                     self._holder[-1].pause()
             else:
@@ -165,7 +166,10 @@ class ScanJob(Job):
             self.result = {"scan_id": sid, "size": totals[0], "files": totals[1], "dirs": totals[2] + 1,
                            "errors": self.p.errors, "seconds": round(time.time() - t0, 1)}
             self.p.phase = "done"
-            prune_old_scans(settings.get("keep_scans", 5))
+            try:
+                prune_old_scans(settings["keep_scans"])
+            except Exception:  # tidying up must never turn a finished scan into a failed one
+                traceback.print_exc()
         except Cancelled:
             con.close()
             store.delete_scan(sid)
@@ -187,22 +191,25 @@ def prune_old_scans(keep: int):
         by_root.setdefault(s["root"].lower(), []).append(s)
     for scans in by_root.values():
         for s in scans[max(1, int(keep)):]:
-            store.delete_scan(s["id"])
+            if not manager.uses_scan(s["id"]):
+                store.delete_scan(s["id"])
     for s in store.list_scans():
         if s["status"] in ("failed", "running") and not any(j.scan_id == s["id"] and j.status in ("running", "paused", "queued")
                                                            for j in manager.jobs.values()):
             if time.time() - (s["started"] or 0) > 60:
                 store.delete_scan(s["id"])
+    store.sweep_orphans()
 
 
 class FuncJob(Job):
     """Generic job around a function(job) that updates self.prog."""
 
-    def __init__(self, kind: str, title: str, fn, scan_id: int | None = None):
+    def __init__(self, kind: str, title: str, fn, scan_id: int | None = None, uses: tuple = ()):
         super().__init__(title)
         self.kind = kind
         self.fn = fn
         self.scan_id = scan_id
+        self.uses = uses
         self.prog: dict = {}
 
     def progress(self):
@@ -250,6 +257,8 @@ class JobManager:
                 job.status = "failed"
                 job.message = f"{type(e).__name__}: {e}"
                 traceback.print_exc()
+            finally:
+                store.release_connections()
         job.finished = time.time()
         if isinstance(job, ScanJob):
             with self.lock:
@@ -277,8 +286,14 @@ class JobManager:
         return [j.to_dict() for j in sorted(self.jobs.values(), key=lambda j: -j.id)
                 if j.status in ("queued", "running", "paused") or (j.finished or 0) > cutoff][:30]
 
+    def uses_scan(self, scan_id: int) -> bool:
+        """Is any unfinished job reading or writing this snapshot?"""
+        return any(j.status in ("queued", "running", "paused")
+                   and scan_id in (j.scan_id, getattr(j, "subtree_of", None), *getattr(j, "uses", ()))
+                   for j in list(self.jobs.values()))
+
     def active_for_scan(self, scan_id: int, kind: str) -> Job | None:
-        for j in self.jobs.values():
+        for j in list(self.jobs.values()):
             if j.scan_id == scan_id and j.kind == kind and j.status in ("queued", "running", "paused"):
                 return j
         return None

@@ -168,8 +168,8 @@ def test_all():
         out = cleanup.delete_items([{"path": target, "scan_id": sid2}], "permanent", False)
         assert out["ok"] == 1 and not os.path.exists(target)
         assert store.get_scan(sid2)["total_size"] == total + 333_333 - 1_500
-        refused = cleanup.delete_items([{"path": os.environ.get("WINDIR", r"C:\Windows") + r"\notepad.exe"}], "permanent", True)
-        assert refused["ok"] == 0 and "Refused" in refused["results"][0]["msg"]
+        # real system files only ever go through the read-only check, never through delete_items
+        assert cleanup.review([os.environ.get("WINDIR", r"C:\Windows") + r"\notepad.exe"])[0]["level"] == "protected"
         # folder delete through the Recycle Bin path
         out = cleanup.delete_items([{"path": os.path.join(root, "empty"), "scan_id": sid2}], "recycle", False)
         assert out["ok"] == 1, out

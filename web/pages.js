@@ -581,7 +581,7 @@ PAGES.dups = async (view) => {
   status();
   const l = (j) => status(); on("jobs", l);
   if (scan.dup_status !== "complete" && !job) {
-    $("#dp-body").innerHTML = `<div class="card"><div class="empty" style="padding:44px"><h2>${scan.dup_status === "cancelled" ? "Duplicate search was cancelled" : "Duplicates not checked yet for this scan"}</h2>
+    $("#dp-body").innerHTML = `<div class="card"><div class="empty" style="padding:44px"><h2>${scan.dup_status === "cancelled" ? "Duplicate search was cancelled" : scan.dup_status === "failed" ? "Duplicate search stopped with an error" : "Duplicates not checked yet for this scan"}</h2>
       <div class="muted" style="max-width:620px;margin:0 auto 14px">DiskAtlas groups files by exact size, quick-checks the first and last 64 KB of each candidate, then hashes the full contents of files that still match. Only files of ${bytes(minSize)} or more are checked (change this in Settings). System files and online-only cloud files are skipped. Nothing is ever deleted automatically.</div>
       <button class="btn primary" id="dp-run2">Find duplicates</button></div></div>`;
     $("#dp-run2").onclick = $("#dp-run").onclick;
@@ -602,7 +602,7 @@ PAGES.dups = async (view) => {
     <div id="dp-groups"></div><div class="row" style="justify-content:center;margin-top:10px"><button class="btn" id="dp-more">Load more</button></div>`;
   const groupsEl = $("#dp-groups");
   let loaded = [];
-  const selected = () => loaded.filter((g) => keep[g.gid] != null).flatMap((g) => g.files.filter((f) => f.id !== keep[g.gid]));
+  const selected = () => loaded.filter((g) => keep[g.gid] != null).flatMap((g) => { const k = g.files.find((f) => f.id === keep[g.gid]); return g.files.filter((f) => f !== k).map((f) => ({ ...f, keep: k.path })); });
   const syncDel = () => { const s = selected(); $("#dp-del").disabled = !s.length; $("#dp-del").innerHTML = `${icon("trash")}Review deletion${s.length ? ` (${s.length} files, ${bytes(s.reduce((a, f) => a + f.size, 0))})` : ""}`; };
   const renderGroup = (g) => `<div class="group" data-gid="${g.gid}"><div class="group-h"><span class="ficon" style="background:${catColor(g.files[0].cat)}">${esc((g.files[0].name.split(".").pop() || "").slice(0, 2).toUpperCase())}</span>
       <div class="grow"><b class="ellipsis">${esc(g.files[0].name)}</b>${g.same_name ? "" : ' <span class="tag">different names</span>'}<div class="tiny muted">${g.count} copies × ${bytes(g.size)} · hash ${esc(g.hash.slice(0, 12))}…</div></div>
@@ -637,7 +637,7 @@ PAGES.dups = async (view) => {
     toast(`Selected one copy to keep in each of ${loaded.length} loaded groups. Review before deleting.`);
   }));
   $("#dp-more").onclick = () => load(false);
-  $("#dp-del").onclick = () => reviewDelete(selected().map((f) => ({ path: f.path, size: f.size, scan_id: sid, kind: "file" })), () => {});
+  $("#dp-del").onclick = () => reviewDelete(selected().map((f) => ({ path: f.path, size: f.size, scan_id: sid, kind: "file", keep: f.keep })), () => {});
   load(true);
 };
 
@@ -657,9 +657,9 @@ PAGES.cleanup = async (view) => {
   };
   const SAFE = { safe: "Low risk", review: "Review", caution: "Caution" };
   el.innerHTML = `<div class="kpis"><div class="kpi"><div class="k">Potentially recoverable</div><div class="v">${bytes(res.total)}</div><div class="s">excluding "large files", which are listed for review only</div></div>
-      <div class="kpi"><div class="k">Low risk</div><div class="v good">${bytes(res.safe)}</div><div class="s">temporary files, Recycle Bin, old installers</div></div>
+      <div class="kpi"><div class="k">Low risk</div><div class="v good">${bytes(res.safe)}</div><div class="s">old temporary files, Recycle Bin</div></div>
       <div class="kpi"><div class="k">Needs your judgement</div><div class="v warn">${bytes(Math.max(0, res.total - res.safe))}</div><div class="s">review each item</div></div></div>
-    <div class="callout mb"><b>How to read this:</b> <span class="tag safe">Low risk</span> items are temporary or regenerated automatically. <span class="tag review">Review</span> items might be unneeded, but only you can tell.
+    <div class="callout mb"><b>How to read this:</b> <span class="tag safe">Low risk</span> items are old temporary files and things you already deleted. <span class="tag review">Review</span> items might be unneeded, but only you can tell.
       <span class="tag caution">Caution</span> items belong to applications or protected areas. Windows system files are never offered. Age alone never makes a file a candidate.</div>
     ${res.groups.map((g) => `<div class="group" data-key="${g.key}"><div class="group-h">
       <input type="checkbox" data-all="${g.key}" ${g.items.length && g.key !== "duplicates" ? "" : "disabled"} data-tip="Select all low-risk items in this group">
@@ -902,7 +902,7 @@ PAGES.settings = async (view) => {
     <div class="card mb"><div class="card-h"><h3>Scanning</h3></div><div class="card-b col" style="gap:16px">
       <div class="field"><span>Scan speed</span><div class="seg" id="st-speed">${[["full", "Full speed"], ["balanced", "Balanced"], ["gentle", "Gentle"]].map(([k, l]) => `<button data-v="${k}" class="${s.scan_speed === k ? "on" : ""}">${l}</button>`).join("")}</div>
         <div class="muted small">Balanced and Gentle pause briefly every few thousand entries so the PC stays responsive. Full speed finishes fastest.</div></div>
-      <label class="check"><input type="checkbox" id="st-bg" ${s.background_io ? "checked" : ""}> Low-priority disk and CPU access (Windows background mode) while scanning and hashing</label>
+      <label class="check"><input type="checkbox" id="st-bg" ${s.background_io ? "checked" : ""}> Low-priority disk and CPU access (Windows background mode) while scanning and hashing. Keeps the PC responsive, but scans can take several times longer.</label>
       <div class="field"><span>Snapshots kept per drive or folder</span><input type="number" id="st-keep" min="1" max="200" value="${s.keep_scans}" style="width:100px"><div class="muted small">Older snapshots are removed automatically after each scan. Snapshots power Storage History comparisons.</div></div>
       <div class="muted small">Junctions and symbolic links are never followed (prevents loops and double counting). Files are never opened during a scan.</div>
     </div></div>
@@ -921,7 +921,7 @@ PAGES.settings = async (view) => {
   const segVal = (id) => $(`${id} button.on`).dataset.v;
   $$(".seg button").forEach((b) => b.addEventListener("click", () => { $$("button", b.parentElement).forEach((x) => x.classList.toggle("on", x === b)); }));
   $("#st-save").onclick = async () => {
-    const body = { scan_speed: segVal("#st-speed"), background_io: $("#st-bg").checked, keep_scans: Math.max(1, +$("#st-keep").value || 20),
+    const body = { scan_speed: segVal("#st-speed"), background_io: $("#st-bg").checked, keep_scans: Math.max(1, Math.min(200, +$("#st-keep").value || 5)),
       dup_min_size: parseSize($("#st-dupmin").value) ?? s.dup_min_size, dup_include_system: $("#st-dupsys").checked, skip_cloud_hash: $("#st-cloud").checked,
       delete_mode: segVal("#st-del"), large_file_threshold: parseSize($("#st-large").value) ?? s.large_file_threshold, unused_days: Math.max(30, +$("#st-unused").value || 180) };
     try { S.meta.settings = await api("/api/settings", { body }); toast("Settings saved", "ok"); } catch (e) { errToast(e); }

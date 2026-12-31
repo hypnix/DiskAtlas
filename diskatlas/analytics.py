@@ -2,12 +2,13 @@
 from __future__ import annotations
 
 import json
-import re
 import os
+import re
 import time
 
 from . import categories as C
 from . import store
+from .paths import long
 from .scanner import AGE_LABELS, SIZE_BUCKET_SQL, SIZE_LABELS, AGE_BUCKET_SQL
 from .winapi import FA_HIDDEN, FA_SYSTEM, attr_names
 
@@ -54,13 +55,31 @@ def root_dir(con):
 def get_dir(con, dir_id=None, path=None):
     if path:
         p = path.rstrip("\\") if len(path.rstrip("\\")) > 2 else path.rstrip("\\") + "\\"
-        r = con.execute("SELECT * FROM dirs WHERE path=? COLLATE NOCASE", (p,)).fetchone()
-        if r is None:
-            r = con.execute("SELECT * FROM dirs WHERE path=?", (p,)).fetchone()
-        return r
+        return con.execute("SELECT * FROM dirs WHERE path=?", (p,)).fetchone() or _find_dir(con, p)
     if dir_id:
         return con.execute("SELECT * FROM dirs WHERE id=?", (dir_id,)).fetchone()
     return root_dir(con)
+
+
+def _find_dir(con, path: str):
+    """Case-insensitive lookup: walk down folder by folder, because the path index is case-sensitive."""
+    r = root_dir(con)
+    if r is None:
+        return None
+    base, want = r["path"].rstrip("\\").lower(), path.rstrip("\\").lower()
+    if want != base and not want.startswith(base + "\\"):
+        return None
+    for part in want[len(base):].strip("\\").split("\\"):
+        if not part:
+            continue
+        nxt = con.execute("SELECT * FROM dirs WHERE parent=? AND name=? COLLATE NOCASE", (r["id"], part)).fetchone()
+        if nxt is None and not part.isascii():  # SQLite only folds A-Z
+            hit = next((x[0] for x in con.execute("SELECT id, name FROM dirs WHERE parent=?", (r["id"],)) if x[1].lower() == part), None)
+            nxt = con.execute("SELECT * FROM dirs WHERE id=?", (hit,)).fetchone() if hit else None
+        if nxt is None:
+            return None
+        r = nxt
+    return r
 
 
 def breadcrumbs(con, row) -> list[dict]:
@@ -398,7 +417,7 @@ def file_detail(scan_id: int, file_id: int) -> dict:
     d["type_name"] = type_name(d["ext"], d["cat"])
     # live values: the file may have changed since the scan
     try:
-        st = os.stat(d["path"], follow_symlinks=False)
+        st = os.stat(long(d["path"]), follow_symlinks=False)
         d["live"] = {"exists": True, "size": st.st_size, "mtime": st.st_mtime, "atime": st.st_atime,
                      "ctime": getattr(st, "st_birthtime", st.st_ctime), "attrs": st.st_file_attributes,
                      "attr_names": attr_names(st.st_file_attributes)}

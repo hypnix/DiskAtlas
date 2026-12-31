@@ -6,7 +6,8 @@ duplicate finder, cleanup review and scan-to-scan history. Everything runs local
 ## Run it
 
 - **Desktop window:** double-click `DiskAtlas.pyw` (uses pywebview, no console window).
-- **In a browser:** double-click `Start DiskAtlas.bat`, or `python serve.py` → http://localhost:8830
+- **In a browser:** double-click `Start DiskAtlas.bat`, or `python serve.py`. The address contains a key that changes
+  on every launch, so open it through the app, not from a bookmark.
 
 Requires Python 3.12+ (uses `DirEntry.is_junction` and `st_birthtime`). `pywebview` is only needed for the window
 version. No other dependencies.
@@ -16,6 +17,8 @@ version. No other dependencies.
 ```
 diskatlas/
   winapi.py      drives, volumes, disk health (one PowerShell query, cached), Recycle Bin, shell actions, clipboard
+  paths.py       path spellings, links and file identity (used by every safety check)
+  instance.py    one running app per data folder, and its private address
   scanner.py     Filesystem Scanner + Storage Indexer (os.scandir, batched SQLite writes, pause/cancel, throttling)
   categories.py  File Categorization Engine (folder hints + extensions)
   store.py       SQLite: data/catalog.db + one data/scans/scan_<id>.db per snapshot
@@ -49,21 +52,40 @@ search and largest-files-in-a-folder fast at any size.
 **Rescans.** Rescanning a folder writes a *new* snapshot. It copies everything outside that folder, scans the
 folder fresh, then fixes the ancestors' totals. The previous snapshot stays browsable the whole time.
 
-**Safety.** Nothing is ever deleted automatically. Every deletion goes through a review screen with an explicit
-confirmation. The Recycle Bin is the default. The server refuses Windows folders, system-attribute files, drive
-roots, profile roots, volume metadata and page/hibernation files no matter what the UI sends. Application data,
-Program Files and hidden items need an extra acknowledgement. Temp items changed in the last day are not marked
-low-risk.
+**Do I have to scan every time?** No. Every scan is saved, and the app opens on the latest one. Scan again only when
+you want current numbers; rescanning a single folder is much quicker than a whole drive.
 
-**Security.** The API listens on 127.0.0.1 only, checks the `Host` header (blocks DNS rebinding) and requires a
-random token embedded in the page. Other websites open in a browser therefore can't call it.
+**Safety.** Nothing is ever deleted automatically. Every deletion goes through a review screen with an explicit
+confirmation, and the Recycle Bin is the default.
+- Always refused: Windows, system files, drive roots, volume metadata, user profiles, the real Desktop, Documents
+  and similar folders (also when they were moved, for example into OneDrive), and every folder that contains one of those.
+  The check resolves short names, junctions, network and `\\?\` spellings, and compares file identities.
+- Extra acknowledgement needed: application data, Program Files, settings folders such as `.ssh`, hidden items.
+- Windows erases files for good when they do not fit in the Recycle Bin or the drive has none. DiskAtlas refuses in
+  that case and says so, instead of claiming it was recycled.
+- A duplicate is only deleted while the copy you keep still exists and neither copy has changed since the comparison
+  (size, date, and first and last 64 KB).
+- Hard links are one file with several names: they are not listed as recoverable space.
+
+This is an early version. Keep a backup of anything you cannot lose.
+
+**Security.** The API listens on 127.0.0.1 only, on a port no other program can share. The page opens only with a random
+per-launch key, stored where just your Windows account, administrators and the system can read it. API calls also need a
+token from that page and a local `Host` header (blocks DNS rebinding). Programs already running under your own account
+are not kept out; they could delete your files without DiskAtlas.
 
 ## Tests
 
 ```
 python tests/test_engine.py                       # synthetic tree: sizes, ranges, junction loop, long paths,
                                                   # categories, search, duplicates, subtree rescan, compare, delete
+python tests/test_safety.py                       # protected folders, path tricks, Recycle Bin, duplicates, links,
+                                                  # local access, double launch (deletes only its own files)
 python tests/validate_real.py "C:\Program Files"  # real folder vs independent walker
 ```
 
 Data lives in `data/` (around 300 MB per snapshot of a 1.2 M-file drive; 5 snapshots kept per location by default).
+
+## License
+
+MIT, see [LICENSE](LICENSE).

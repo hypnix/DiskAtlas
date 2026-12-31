@@ -1,15 +1,18 @@
 """Local HTTP API + static frontend. Binds to 127.0.0.1 only.
 
-Every /api call must carry the per-launch token that is embedded in index.html, and the Host header
-must be localhost, so other web pages open in a browser cannot drive the app (no cross-site
-requests, no DNS rebinding). That matters because this API can delete files.
+The page itself only opens with a random key in its address that changes on every launch, so other programs
+and other Windows accounts on this PC cannot get in. Every /api call must also carry the per-launch token
+embedded in that page, and the Host header must be localhost, so web pages open in a browser cannot drive the
+app (no cross-site requests, no DNS rebinding). That matters because this API can delete files.
 """
 from __future__ import annotations
 
 import json
 import mimetypes
 import os
+import re
 import secrets
+import socket
 import sqlite3
 import threading
 import time
@@ -19,7 +22,7 @@ from urllib.parse import parse_qs, urlparse
 
 from . import analytics as A
 from . import categories as C
-from . import cleanup, duplicates, history, store
+from . import cleanup, duplicates, history, instance, store
 from .jobs import FuncJob, ScanJob, manager
 from .scanner import AGE_LABELS, SIZE_LABELS
 from .winapi import (copy_to_clipboard, detect_drives, empty_recycle_bin, known_folders, logical_drives, open_path,
@@ -27,7 +30,8 @@ from .winapi import (copy_to_clipboard, detect_drives, empty_recycle_bin, known_
 
 WEB = os.path.join(store.ROOT, "web")
 TOKEN = secrets.token_urlsafe(24)
-VERSION = "1.0.0"
+KEY = secrets.token_urlsafe(24)
+VERSION = "1.1.0"
 ALLOWED_HOSTS = {"127.0.0.1", "localhost"}
 
 
@@ -84,7 +88,7 @@ def h_scans(q, body):
 
 def h_scan_delete(q, body):
     sid = int(body["scan"])
-    if manager.active_for_scan(sid, "scan") or manager.active_for_scan(sid, "dups"):
+    if manager.uses_scan(sid):
         raise ApiError("That scan is busy")
     store.delete_scan(sid)
     return {"ok": True}
@@ -247,7 +251,9 @@ def h_delete(q, body):
 def h_recycle_empty(q, body):
     if not body.get("confirmed"):
         raise ApiError("Must be confirmed")
-    drive = body.get("drive")
+    drive = str(body.get("drive") or "")
+    if not re.fullmatch(r"[A-Za-z]:\\", drive):  # without a drive Windows would empty every Recycle Bin
+        raise ApiError("Choose a drive")
     before = recycle_bin_info(drive)
     ok = empty_recycle_bin(drive)
     return {"ok": ok, "freed": before.get("size", 0) if ok else 0}
@@ -258,9 +264,11 @@ def h_compare_run(q, body):
     if a == b:
         raise ApiError("Pick two different snapshots")
     sa, sb = store.get_scan(a), store.get_scan(b)
+    if not sa or not sb:
+        raise ApiError("That scan no longer exists", 404)
     if (sa["finished"] or 0) > (sb["finished"] or 0):
         a, b = b, a
-    job = manager.submit(FuncJob("compare", "Compare snapshots", lambda j: history.compare(a, b, j)))
+    job = manager.submit(FuncJob("compare", "Compare snapshots", lambda j: history.compare(a, b, j), uses=(a, b)))
     return job.to_dict()
 
 
@@ -276,7 +284,10 @@ def h_trends(q, body):
 
 def h_settings(q, body):
     if body is not None:
-        return store.set_settings(body)
+        try:
+            return store.set_settings(body)
+        except ValueError as e:
+            raise ApiError(str(e))
     return store.get_settings()
 
 
@@ -334,9 +345,14 @@ POST = {
 }
 
 
+def _same(given, secret: str) -> bool:
+    return secrets.compare_digest((given or "").encode("utf-8", "replace"), secret.encode())
+
+
 class Handler(BaseHTTPRequestHandler):
     server_version = "DiskAtlas"
     protocol_version = "HTTP/1.1"
+    timeout = 120  # drop connections that sit idle
 
     def log_message(self, *a):
         pass
@@ -365,7 +381,7 @@ class Handler(BaseHTTPRequestHandler):
         if not self._host_ok():
             return self._json(403, {"error": "Bad host"})
         if url.path.startswith("/api/"):
-            if not secrets.compare_digest(self.headers.get("X-DiskAtlas-Token", ""), TOKEN):
+            if not _same(self.headers.get("X-DiskAtlas-Token"), TOKEN):
                 return self._json(403, {"error": "Missing or wrong token - reload the page"})
             fn = table.get(url.path)
             if fn is None:
@@ -377,28 +393,36 @@ class Handler(BaseHTTPRequestHandler):
                 return self._json(e.code, {"error": str(e)})
             except FileNotFoundError as e:
                 return self._json(404, {"error": str(e)})
+            except (KeyError, TypeError, ValueError) as e:
+                traceback.print_exc()
+                return self._json(400, {"error": f"Bad request ({type(e).__name__}: {e})"})
             except sqlite3.OperationalError as e:
                 traceback.print_exc()
                 return self._json(503, {"error": f"Database busy or damaged: {e}"})
             except Exception as e:
                 traceback.print_exc()
                 return self._json(500, {"error": f"{type(e).__name__}: {e}"})
+            finally:
+                store.release_connections()  # an open snapshot cannot be deleted
         if table is POST:
             return self._json(404, {"error": "Not found"})
-        return self._static(url.path)
+        return self._static(url.path, parse_qs(url.query))
 
-    def _static(self, path):
+    def _static(self, path, q):
         if path in ("/", "/index.html"):
+            if not _same((q.get("k") or [""])[-1], KEY):
+                return self._send(403, b"<!doctype html><title>DiskAtlas</title><p>Open DiskAtlas from its shortcut. "
+                                       b"This address only works with the key of the current session.",
+                                  "text/html; charset=utf-8")
             with open(os.path.join(WEB, "index.html"), "rb") as fh:
                 html = fh.read().replace(b"__TOKEN__", TOKEN.encode())
-            csp = ("default-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; "
-                   "font-src 'self' https://fonts.gstatic.com; script-src 'self'; connect-src 'self'; frame-ancestors 'none'")
+            csp = ("default-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; "
+                   "base-uri 'none'; form-action 'none'; script-src 'self'; connect-src 'self'; frame-ancestors 'none'")
             return self._send(200, html, "text/html; charset=utf-8", {"Content-Security-Policy": csp})
-        rel = os.path.normpath(path.lstrip("/")).replace("\\", "/")
-        if rel.startswith("..") or ":" in rel:
-            return self._json(404, {"error": "Not found"})
-        full = os.path.join(WEB, rel)
-        if not os.path.isfile(full):
+        # only files that are directly in web/ exist here; the requested text is never used as a path
+        name = next((n for n in os.listdir(WEB) if "/" + n == path), None)
+        full = os.path.join(WEB, name) if name else ""
+        if not name or not os.path.isfile(full):
             return self._json(404, {"error": "Not found"})
         ctype = mimetypes.guess_type(full)[0] or "application/octet-stream"
         if ctype.startswith("text/") or ctype.endswith("javascript"):
@@ -410,13 +434,19 @@ class Handler(BaseHTTPRequestHandler):
         self._dispatch(GET, None)
 
     def do_POST(self):
-        n = int(self.headers.get("Content-Length") or 0)
-        if n > 20 * 1024 * 1024:
+        try:
+            n = int(self.headers.get("Content-Length") or 0)
+        except ValueError:
+            n = -1
+        if n < 0 or n > 20 * 1024 * 1024:
+            self.close_connection = True  # the body is not read, so the connection cannot be reused
             return self._json(413, {"error": "Too large"})
         raw = self.rfile.read(n) if n else b"{}"
         try:
             body = json.loads(raw or b"{}")
-        except json.JSONDecodeError:
+        except ValueError:
+            body = None
+        if not isinstance(body, dict):
             return self._json(400, {"error": "Bad JSON"})
         self._dispatch(POST, body)
 
@@ -430,7 +460,29 @@ def usage_sampler():
         time.sleep(1800)
 
 
-def make_server(port: int) -> ThreadingHTTPServer:
+class Server(ThreadingHTTPServer):
+    daemon_threads = True
+    # On Windows "reuse address" lets a second program listen on the same port; ask for the opposite.
+    allow_reuse_address = False
+
+    def server_bind(self):
+        self.socket.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+        super().server_bind()
+
+    @property
+    def url(self) -> str:
+        return f"http://127.0.0.1:{self.server_address[1]}/?k={KEY}"
+
+
+def make_server(port: int) -> Server:
+    """Raises instance.AlreadyRunning if DiskAtlas is open, OSError if the port is taken."""
+    instance.acquire()
+    try:
+        srv = Server(("127.0.0.1", port), Handler)
+    except OSError:
+        instance.release()
+        raise
+    instance.publish(srv.url)
     store.ensure_dirs()
     store.catalog()
     mimetypes.add_type("text/javascript", ".js")
@@ -441,8 +493,7 @@ def make_server(port: int) -> ThreadingHTTPServer:
             store.update_scan(s["id"], status="failed", message="Interrupted (app closed during scan)")
         if s.get("dup_status") == "running":
             store.update_scan(s["id"], dup_status="cancelled")
-    srv = ThreadingHTTPServer(("127.0.0.1", port), Handler)
-    srv.daemon_threads = True
+    store.sweep_orphans()
     threading.Thread(target=usage_sampler, daemon=True).start()
     threading.Thread(target=lambda: detect_drives(True), daemon=True).start()  # warm the hardware cache
     return srv
