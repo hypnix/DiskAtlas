@@ -31,7 +31,7 @@ from .winapi import (copy_to_clipboard, detect_drives, empty_recycle_bin, known_
 WEB = os.path.join(store.ROOT, "web")
 TOKEN = secrets.token_urlsafe(24)
 KEY = secrets.token_urlsafe(24)
-VERSION = "1.1.0"
+VERSION = "1.2.0"
 ALLOWED_HOSTS = {"127.0.0.1", "localhost"}
 
 
@@ -474,7 +474,7 @@ class Server(ThreadingHTTPServer):
         return f"http://127.0.0.1:{self.server_address[1]}/?k={KEY}"
 
 
-def make_server(port: int) -> Server:
+def make_server(port: int, window=False) -> Server:
     """Raises instance.AlreadyRunning if DiskAtlas is open, OSError if the port is taken."""
     instance.acquire()
     try:
@@ -482,7 +482,7 @@ def make_server(port: int) -> Server:
     except OSError:
         instance.release()
         raise
-    instance.publish(srv.url)
+    instance.publish(srv.url, window)
     store.ensure_dirs()
     store.catalog()
     mimetypes.add_type("text/javascript", ".js")

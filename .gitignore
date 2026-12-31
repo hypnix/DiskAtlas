@@ -3,3 +3,6 @@ __pycache__/
 *.pyc
 tests/_tree-*/
 .pytest_cache/
+dev-data/
+dist/
+installer/version_info.txt

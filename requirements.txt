@@ -1,0 +1,2 @@
+# only the desktop window needs this; the browser version runs on plain Python
+pywebview>=6.2,<7

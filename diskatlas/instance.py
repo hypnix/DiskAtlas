@@ -19,6 +19,7 @@ class AlreadyRunning(Exception):
         super().__init__("DiskAtlas is already running")
         self.url = session.get("url")
         self.pid = session.get("pid")
+        self.window = bool(session.get("window"))  # it has its own window (not a browser page)
 
 
 def _session_file() -> str:
@@ -35,6 +36,7 @@ def acquire():
     global _lock
     if _lock is not None:
         return
+    store.move_old_data()
     store.ensure_dirs()
     fh = open(os.path.join(store.DATA_DIR, "app.lock"), "a+b")
     try:
@@ -58,6 +60,6 @@ def release():
         _lock = None
 
 
-def publish(url: str):
+def publish(url: str, window=False):
     with open(_session_file(), "w", encoding="utf-8") as fh:
-        json.dump({"url": url, "pid": os.getpid()}, fh)
+        json.dump({"url": url, "pid": os.getpid(), "window": window}, fh)

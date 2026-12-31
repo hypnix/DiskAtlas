@@ -1,8 +1,9 @@
 """SQLite storage.
 
 Layout:
-  data/catalog.db           - list of scans, drive usage samples, settings, cached comparisons
-  data/scans/scan_<id>.db   - one database per scan snapshot (dirs + files + precomputed stats)
+  catalog.db           - list of scans, drive usage samples, settings, cached comparisons
+  scans/scan_<id>.db   - one database per scan snapshot (dirs + files + precomputed stats)
+Both live in %LOCALAPPDATA%\\DiskAtlas (or DISKATLAS_DATA), apart from the program, so updates never touch them.
 
 Folders get ids in depth-first order, and each folder records `last`, the highest id inside it. So
 "everything under folder X" is the contiguous range id BETWEEN X.id AND X.last, which turns subtree
@@ -14,12 +15,15 @@ from __future__ import annotations
 import json
 import os
 import re
+import shutil
 import sqlite3
 import threading
 import time
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-DATA_DIR = os.environ.get("DISKATLAS_DATA") or os.path.join(ROOT, "data")
+OLD_DATA_DIR = os.path.join(ROOT, "data")  # before 1.2 scans were kept next to the program
+DATA_DIR = os.environ.get("DISKATLAS_DATA") or os.path.join(
+    os.environ.get("LOCALAPPDATA") or os.path.expanduser(r"~\AppData\Local"), "DiskAtlas")
 SCAN_DIR = os.path.join(DATA_DIR, "scans")
 
 CATALOG_SCHEMA = """
@@ -94,6 +98,32 @@ def check_setting(key: str, value):
 
 _local = threading.local()
 _catalog_lock = threading.RLock()
+
+
+def move_old_data():
+    """Bring scans saved by versions before 1.2 to the new data folder. If that is not possible right now (still in
+    use, other drive full), keep using them where they are: scans are never left behind or half moved."""
+    global DATA_DIR, SCAN_DIR
+    if os.environ.get("DISKATLAS_DATA") or not os.path.isfile(os.path.join(OLD_DATA_DIR, "catalog.db")):
+        return
+    if os.path.exists(os.path.join(DATA_DIR, "catalog.db")):
+        return  # the new folder is already in use
+    try:
+        os.makedirs(os.path.dirname(DATA_DIR), exist_ok=True)
+        if os.path.isdir(DATA_DIR):
+            os.rmdir(DATA_DIR)  # only succeeds when empty
+        try:
+            os.rename(OLD_DATA_DIR, DATA_DIR)  # same drive: one step, all or nothing
+        except OSError as e:
+            if e.winerror != 17:  # 17 = different drive
+                raise
+            part = DATA_DIR + ".moving"
+            shutil.rmtree(part, ignore_errors=True)
+            shutil.copytree(OLD_DATA_DIR, part)
+            os.rename(part, DATA_DIR)  # the originals stay as a backup
+    except OSError:
+        DATA_DIR = OLD_DATA_DIR
+        SCAN_DIR = os.path.join(DATA_DIR, "scans")
 
 
 def ensure_dirs():

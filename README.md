@@ -3,14 +3,25 @@
 A storage analyzer for Windows: real filesystem scanning, an SQLite index, treemap, file explorer,
 duplicate finder, cleanup review and scan-to-scan history. Everything runs locally; nothing leaves the PC.
 
-## Run it
+## Install
 
-- **Desktop window:** double-click `DiskAtlas.pyw` (uses pywebview, no console window).
-- **In a browser:** double-click `Start DiskAtlas.bat`, or `python serve.py`. The address contains a key that changes
-  on every launch, so open it through the app, not from a bookmark.
+Download **[DiskAtlas-Setup.exe](https://github.com/hypnix/DiskAtlas/releases/latest/download/DiskAtlas-Setup.exe)** and
+run it. Python is not needed. It installs for your Windows account only (no administrator prompt) and adds a Start menu
+entry and an uninstaller. For 64-bit Windows 10 and 11.
 
-Requires Python 3.12+ (uses `DirEntry.is_junction` and `st_birthtime`). `pywebview` is only needed for the window
-version. No other dependencies.
+The installer is not code-signed, so Windows may show "Windows protected your PC". Choose **More info → Run anyway**
+if you trust it, or run from source as below. The SHA-256 of each installer is in its release notes.
+
+To update, run the newer installer. Your scans and settings are kept.
+
+## Run from source
+
+Requires Python 3.12+.
+
+- **Desktop window:** `pip install -r requirements.txt` once, then double-click `DiskAtlas.pyw`.
+- **In a browser:** double-click `Start DiskAtlas.bat`, or `python serve.py` (no packages needed). The address contains
+  a key that changes on every launch, so open it through the app, not from a bookmark.
+- **Build the installer:** `python installer/build_setup.py` (needs [Inno Setup 6](https://jrsoftware.org/isinfo.php)).
 
 ## How it works
 
@@ -21,13 +32,14 @@ diskatlas/
   instance.py    one running app per data folder, and its private address
   scanner.py     Filesystem Scanner + Storage Indexer (os.scandir, batched SQLite writes, pause/cancel, throttling)
   categories.py  File Categorization Engine (folder hints + extensions)
-  store.py       SQLite: data/catalog.db + one data/scans/scan_<id>.db per snapshot
+  store.py       SQLite: catalog.db + one scans/scan_<id>.db per snapshot
   analytics.py   Storage Analytics Engine + Search Engine (all read queries)
   duplicates.py  Duplicate Detection Engine (size -> partial hash -> full BLAKE2b hash)
   history.py     Historical Comparison Engine (snapshot diffs, usage trends)
   cleanup.py     Cleanup Manager (suggestions, protection rules, deletion, index updates)
   jobs.py        background jobs (one scan at a time, queued), progress for the UI
   server.py      local HTTP API on 127.0.0.1 with a per-launch token
+installer/       builds DiskAtlas-Setup.exe (PyInstaller + Inno Setup)
 web/             frontend (vanilla JS, no build step): core.js, viz.js (treemap + charts), pages.js
 ```
 
@@ -84,7 +96,7 @@ python tests/test_safety.py                       # protected folders, path tric
 python tests/validate_real.py "C:\Program Files"  # real folder vs independent walker
 ```
 
-Data lives in `data/` (around 300 MB per snapshot of a 1.2 M-file drive; 5 snapshots kept per location by default).
+Data lives in `%LOCALAPPDATA%\DiskAtlas`, or the folder in `DISKATLAS_DATA` (around 300 MB per snapshot of a 1.2 M-file drive; 5 snapshots kept per location by default).
 
 ## License
 

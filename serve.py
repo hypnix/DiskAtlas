@@ -6,14 +6,17 @@ import webbrowser
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
-from diskatlas.instance import AlreadyRunning  # noqa: E402
-from diskatlas.server import make_server  # noqa: E402
-
 if __name__ == "__main__":
     ap = argparse.ArgumentParser()
     ap.add_argument("--port", type=int, default=8830)
     ap.add_argument("--no-browser", action="store_true")
+    ap.add_argument("--data-dir", help="keep scans in another folder (default: %%LOCALAPPDATA%%\\DiskAtlas)")
     args = ap.parse_args()
+    if args.data_dir:
+        os.environ["DISKATLAS_DATA"] = os.path.abspath(args.data_dir)  # read when diskatlas is imported
+    from diskatlas.instance import AlreadyRunning
+    from diskatlas.server import make_server
+
     try:
         srv = make_server(args.port)
     except AlreadyRunning as e:

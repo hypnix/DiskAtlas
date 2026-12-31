@@ -253,6 +253,37 @@ def test_settings_snapshots_and_failures():
     assert not os.path.exists(store.scan_path(sid))
 
 
+def test_old_scans_move_to_the_new_folder():
+    code = """import os, sys
+sys.path.insert(0, sys.argv[1]); os.environ.pop('DISKATLAS_DATA', None)
+os.environ['LOCALAPPDATA'] = sys.argv[2]
+from diskatlas import store
+store.OLD_DATA_DIR = sys.argv[3]
+store.move_old_data()
+print(store.DATA_DIR)"""
+
+    def move(local, old):
+        res = subprocess.run([sys.executable, "-c", code, os.path.dirname(HERE), local, old], capture_output=True, text=True, timeout=30)
+        assert res.returncode == 0, res.stderr
+        return res.stdout.strip()
+
+    local, old = folder("Local"), folder(r"program\data")
+    new = local + r"\DiskAtlas"
+    assert move(local, old) == new and not os.path.exists(new)  # nothing to move
+    write(old + r"\catalog.db", b"cat")
+    write(old + r"\scans\scan_1.db", b"scan")
+    with open(old + r"\scans\scan_1.db", "rb"):  # still in use: stay with the old folder, complete
+        assert move(local, old) == old and os.path.exists(old + r"\catalog.db")
+    os.makedirs(new, exist_ok=True)
+    assert move(local, old) == new and not os.path.exists(old)
+    with open(new + r"\scans\scan_1.db", "rb") as fh:
+        assert fh.read() == b"scan"
+    write(old + r"\catalog.db", b"other")  # never overwrites scans that are already there
+    assert move(local, old) == new
+    with open(new + r"\catalog.db", "rb") as fh:
+        assert fh.read() == b"cat"
+
+
 def test_background_priority_works():
     ok = []
     t = threading.Thread(target=lambda: ok.extend([winapi.set_background_priority(True), winapi.set_background_priority(False)]))
